@@ -36,6 +36,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
 
       - name: Verify the core has no dependencies
         if: runner.os != 'Windows'
@@ -89,6 +90,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Conformance suite over QUIC
         working-directory: adapters/quic
         run: go test -race -count=1 ./...
@@ -107,6 +109,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Build and test against the newest quic-go
         working-directory: adapters/quic
         run: |
@@ -124,6 +127,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
 
       - name: Wire format
         run: go test -run XXX -fuzz=FuzzParseHeader -fuzztime=60s ./internal/frame
@@ -161,6 +165,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Soak and leak detection
         # The runtime's own detector proves a goroutine is permanently
         # blocked, which counting stacks by hand cannot. It is built in from
@@ -179,6 +184,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Smoke-run the comparison suite
         working-directory: bench
         run: go test -bench=. -benchtime=10x -run XXX ./...
@@ -203,6 +209,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache-dependency-path: ${{ matrix.module }}/go.sum
       # Tools run by exact version through the module proxy, so they are
       # pinned and checksum-verified like any other dependency.
@@ -224,6 +231,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache: false
       - name: actionlint
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
@@ -250,6 +258,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache-dependency-path: head/bench/go.sum
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@latest
@@ -270,6 +279,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Concurrency-sensitive tests, repeated
         # Several send-path bugs only ever showed under repetition with
         # other tests competing for the cores: an ordering slip at a batch
@@ -292,6 +302,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.x'
+          check-latest: true
 
       - name: Shape loopback (200ms RTT, 100mbit)
         # The in-process delay harness has no bandwidth limit, so its numbers
