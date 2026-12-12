@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/giraffesyo/portunus/compare/v0.1.2...v0.1.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** build with Go 1.27.5 for its encoding/json, net/http and mime/multipart security fixes ([#12](https://github.com/giraffesyo/portunus/issues/12)) ([9cd4bff](https://github.com/giraffesyo/portunus/commit/9cd4bff82c3b62ead048077c5b004cdd1cc9eef2))
+
 ## [0.1.2](https://github.com/giraffesyo/portunus/compare/v0.1.1...v0.1.2) (2026-12-12)
 
 
