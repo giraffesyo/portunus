@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -319,34 +320,18 @@ func TestAdmissionWakeIsPassedOn(t *testing.T) {
 	if _, err := w.appendData(filler, payload, 0, true, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
-	queued := func(n int) {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			w.mu.Lock()
-			got := len(w.admitQ)
-			w.mu.Unlock()
-			if got == n {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%d writers queued in admission, want %d", got, n)
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
 	quit := make(chan error, 1)
 	go func() {
 		_, err := w.appendData(quitter, payload, 0, false, nil, nil, false)
 		quit <- err
 	}()
-	queued(1)
+	admissionQueued(t, w, 1)
 	done := make(chan error, 1)
 	go func() {
 		_, err := w.appendData(behind, payload, 0, false, nil, nil, false)
 		done <- err
 	}()
-	queued(2)
+	admissionQueued(t, w, 2)
 
 	// The head of the queue will be admitted and find its stream abandoned.
 	quitter.sendAborted.Store(true)
@@ -362,6 +347,88 @@ func TestAdmissionWakeIsPassedOn(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("writer behind an abandoned one was never woken")
+	}
+}
+
+// admissionQueued waits until n writers are parked in admission.
+func admissionQueued(t *testing.T, w *writer, n int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		w.mu.Lock()
+		got := len(w.admitQ)
+		w.mu.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d writers queued in admission, want %d", got, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A write deadline set while a Write waits in admission releases it, though
+// none was set when it began.
+func TestAdmissionDeadlineSetWhileQueued(t *testing.T) {
+	// One frame per batch, so a second write queues behind the first.
+	cfg := &Config{MaxBatchBytes: 64<<10 + frame.HeaderSize, InitialWindow: 4 << 20}
+	client, server := pair(t, cfg)
+	filler, _ := announced(t, client, server)
+	waiter, _ := announced(t, client, server)
+	w := client.w
+	payload := make([]byte, 64<<10)
+
+	release := pinFlusher(t, w)
+	defer release()
+	if _, err := w.appendData(filler, payload, 0, true, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := waiter.Write(payload)
+		done <- err
+	}()
+	admissionQueued(t, w, 1)
+	if err := waiter.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("want deadline error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a deadline set while a write waited in admission did not wake it")
+	}
+	admissionQueued(t, w, 0)
+}
+
+// A write that finds its stream's deadline armed once admitted is copied,
+// though it chose zero copy before the deadline was set: a buffer pinned for
+// the flush could not honor it.
+func TestDeadlineArmedByAdmissionTakesCopyPath(t *testing.T) {
+	client, server := pair(t, nil)
+	st, _ := announced(t, client, server)
+	w := client.w
+
+	release := pinFlusher(t, w)
+	defer release()
+	if err := st.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.appendData(st, make([]byte, 64<<10), 0, false, &st.wd, nil, false)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a write under a deadline pinned its buffer for a flush that never came")
 	}
 }
 

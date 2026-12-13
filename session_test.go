@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -332,6 +333,159 @@ func TestWriteDeadlineWhenWindowExhausted(t *testing.T) {
 	_, err := cs.Write(make([]byte, 8<<20))
 	if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("want deadline error, got %v", err)
+	}
+}
+
+// A deadline set while a Write or WriteTo waits wakes it, though none was set when it began.
+func TestDeadlineSetWhileParkedWakesIt(t *testing.T) {
+	cases := []struct {
+		name string
+		wait func(st *NativeStream) error
+		set  func(st *NativeStream, t time.Time) error
+	}{
+		{"write waiting for credit", func(st *NativeStream) error {
+			_, err := st.Write(make([]byte, 8<<20))
+			return err
+		}, (*NativeStream).SetWriteDeadline},
+		{"WriteTo waiting for data", func(st *NativeStream) error {
+			_, err := st.WriteTo(io.Discard)
+			return err
+		}, (*NativeStream).SetReadDeadline},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := pipePair(t, nil)
+				opened, _ := openAccept(t, client, server)
+				cs := opened.(*NativeStream)
+
+				done := make(chan error, 1)
+				go func() { done <- tc.wait(cs) }()
+				synctest.Wait()
+				if err := tc.set(cs, time.Unix(1, 0)); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case err := <-done:
+					if !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatalf("want deadline error, got %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("a deadline set while it waited did not wake it")
+				}
+			})
+		})
+	}
+}
+
+// A deadline set while a Read waits, but not yet passed, or cleared, leaves it waiting for data.
+func TestDeadlineMovedWhileParkedKeepsWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := pipePair(t, nil)
+		cs, ss := openAccept(t, client, server)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(cs, make([]byte, 5))
+			done <- err
+		}()
+		synctest.Wait()
+		for _, d := range []time.Time{time.Now().Add(time.Hour), {}} {
+			if err := cs.SetReadDeadline(d); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("read returned with no data and no deadline passed: %v", err)
+			default:
+			}
+		}
+		if _, err := ss.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A Write its deadline wakes fails, though credit arrived in the same instant.
+func TestWriteWokenByDeadlineTakesNoCredit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := pipePair(t, nil)
+		opened, _ := openAccept(t, client, server)
+		cs := opened.(*NativeStream)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := cs.Write(make([]byte, 8<<20))
+			done <- err
+		}()
+		synctest.Wait()
+		// Credit the peer never granted: a write that took it would overrun the window.
+		cs.mu.Lock()
+		limit := cs.sendLimit
+		cs.sendLimit++
+		cs.mu.Unlock()
+		if err := cs.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("want deadline error, got %v", err)
+		}
+		cs.mu.Lock()
+		sent := cs.sent
+		cs.mu.Unlock()
+		if sent != limit {
+			t.Fatalf("a write its deadline woke went on to send %d bytes", sent-limit)
+		}
+	})
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A read deadline that passes while WriteTo is busy stops it, though more data has arrived.
+func TestWriteToStopsAtPassedDeadline(t *testing.T) {
+	client, server := pair(t, nil)
+	opened, ss := openAccept(t, client, server)
+	cs := opened.(*NativeStream)
+
+	calls := 0
+	dst := writerFunc(func(p []byte) (int, error) {
+		calls++
+		if calls > 1 {
+			return len(p), nil
+		}
+		if err := cs.SetReadDeadline(time.Unix(1, 0)); err != nil {
+			return 0, err
+		}
+		if _, err := ss.Write([]byte("second")); err != nil {
+			return 0, err
+		}
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			cs.mu.Lock()
+			queued := len(cs.rq)
+			cs.mu.Unlock()
+			if queued > 0 {
+				return len(p), nil
+			}
+			if time.Now().After(deadline) {
+				return 0, errors.New("the second write never arrived")
+			}
+		}
+	})
+	if _, err := ss.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	n, err := cs.WriteTo(dst)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("want deadline error, got %v", err)
+	}
+	if calls != 1 || n != int64(len("first")) {
+		t.Fatalf("WriteTo went on after its deadline passed: %d writes, %d bytes", calls, n)
 	}
 }
 

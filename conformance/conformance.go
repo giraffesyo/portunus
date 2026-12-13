@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"testing"
@@ -39,6 +40,8 @@ func Run(t *testing.T, newPair Pair) {
 		{"CancelWriteReachesPeer", testCancelWrite},
 		{"CancelReadStopsPeer", testCancelRead},
 		{"ReadDeadline", testReadDeadline},
+		{"DeadlineWakesAParkedRead", testDeadlineWakesParkedRead},
+		{"HijackableByAnHTTPServer", testHTTPHijack},
 		{"ConcurrentStreams", testConcurrentStreams},
 		{"StreamIDsAreDistinct", testStreamIDs},
 		{"AcceptHonorsContext", testAcceptContext},
@@ -262,6 +265,90 @@ func testReadDeadline(t *testing.T, newPair Pair) {
 		t.Logf("note: deadline error does not match os.ErrDeadlineExceeded: %v", err)
 	}
 }
+
+// A deadline set while a Read waits wakes it, though none was set when it began.
+func testDeadlineWakesParkedRead(t *testing.T, newPair Pair) {
+	client, server := newPair(t)
+	c := ctx(t)
+
+	cs := open(t, c, client)
+	_ = accept(t, c, server)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := cs.Read(make([]byte, 16))
+		done <- err
+	}()
+	// Time for the Read to park, which is the case under test; one not yet parked passes anyway.
+	time.Sleep(50 * time.Millisecond)
+	if err := cs.SetReadDeadline(time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("a parked read its deadline ended must fail as a timeout, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a deadline set while a read was parked did not wake it")
+	}
+}
+
+// An http.Server serving streams can hijack one whose handler took a moment, as every websocket
+// upgrade does: Hijack ends the server's background read by setting a deadline already passed.
+func testHTTPHijack(t *testing.T, newPair Pair) {
+	client, server := newPair(t)
+	c := ctx(t)
+
+	hijacked := make(chan error, 1)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(100 * time.Millisecond)
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			hijacked <- err
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	ln := newStreamListener(c, server)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	st, err := client.OpenStream(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(st, "GET / HTTP/1.1\r\nHost: portunus\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-hijacked:
+		if err != nil {
+			t.Fatalf("hijacking the stream: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("an http.Server could not hijack a stream: its background read was never woken")
+	}
+}
+
+// streamListener serves a session's accepted streams to an http.Server.
+type streamListener struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	s      portunus.Session
+}
+
+func newStreamListener(c context.Context, s portunus.Session) *streamListener {
+	c, cancel := context.WithCancel(c)
+	return &streamListener{ctx: c, cancel: cancel, s: s}
+}
+
+func (l *streamListener) Accept() (net.Conn, error) { return l.s.AcceptStream(l.ctx) }
+func (l *streamListener) Close() error              { l.cancel(); return nil }
+func (l *streamListener) Addr() net.Addr            { return &net.UnixAddr{Name: "portunus", Net: "unix"} }
 
 func testConcurrentStreams(t *testing.T, newPair Pair) {
 	client, server := newPair(t)

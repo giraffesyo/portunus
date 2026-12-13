@@ -374,7 +374,7 @@ func (w *writer) appendStreamControl(st *NativeStream, h frame.Header, payload [
 // how many were taken shows in the count returned. hold stages a copied
 // frame without claiming the flush: the caller undertakes to flush, with
 // another frame or with kick.
-func (w *writer) appendData(st *NativeStream, payload []byte, flags frame.Flags, copyOnly bool, deadline <-chan struct{}, more [][]byte, hold bool) (int, error) {
+func (w *writer) appendData(st *NativeStream, payload []byte, flags frame.Flags, copyOnly bool, dl *deadline, more [][]byte, hold bool) (int, error) {
 	if len(payload) < zeroCopyThreshold && w.appendSmall(st, payload, flags, hold) {
 		return len(payload), nil
 	}
@@ -386,10 +386,13 @@ func (w *writer) appendData(st *NativeStream, payload []byte, flags frame.Flags,
 	// Admission is decided on the first frame alone, so a long write waits
 	// for exactly what a single frame would and is never held out for
 	// wanting more.
-	woken, err := w.admitLocked(st, frame.HeaderSize+first, deadline)
+	woken, err := w.admitLocked(st, frame.HeaderSize+first, dl)
 	if err != nil {
 		return 0, err
 	}
+	// A deadline set while this write waited for admission stays
+	// enforceable only if the caller's buffer is not pinned for the flush.
+	copyOnly = copyOnly || dl != nil && dl.armed.Load()
 
 	if st.sendAborted.Load() {
 		// Abandoned while this write was in flight. Staging now would
@@ -707,7 +710,7 @@ func (w *writer) gatherShardsLocked() int {
 // the flusher's next swap raced them and took a nearly empty batch; and all
 // of them woke to contend for room a few could use, measured at 3.5 parks
 // per frame with 64 bulk writers.
-func (w *writer) admitLocked(st *NativeStream, total int, deadline <-chan struct{}) (woken bool, err error) {
+func (w *writer) admitLocked(st *NativeStream, total int, dl *deadline) (woken bool, err error) {
 	waiting := false
 	for w.err == nil && w.admissionBlockedLocked(st, total) {
 		if w.claimFlushLocked() {
@@ -730,10 +733,16 @@ func (w *writer) admitLocked(st *NativeStream, total int, deadline <-chan struct
 		// keeps its place at the head rather than starting over.
 		w.enqueueAdmitLocked(st, woken)
 		w.mu.Unlock()
+		// Fetched at the park, not passed in: a deadline set while this
+		// writer waits must close the channel it waits on.
+		var expired <-chan struct{}
+		if dl != nil {
+			expired = dl.wait()
+		}
 		var werr error
 		select {
 		case <-st.admitCh:
-		case <-deadline:
+		case <-expired:
 			werr = os.ErrDeadlineExceeded
 		case <-w.s.done:
 			werr = w.s.closedErr()
