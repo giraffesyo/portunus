@@ -513,7 +513,11 @@ func (s *NativeStream) writeLocked(p []byte, rest [][]byte) (total int64, used i
 			case <-wd:
 				return total, used, os.ErrDeadlineExceeded
 			}
+			// The wake may be the deadline's own, with credit arriving too.
 			wd = s.writeDeadline()
+			if isClosedChan(wd) {
+				return total, used, os.ErrDeadlineExceeded
+			}
 			s.mu.Lock()
 		}
 		credit := s.sendLimit - s.sent

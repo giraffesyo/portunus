@@ -390,6 +390,9 @@ func (w *writer) appendData(st *NativeStream, payload []byte, flags frame.Flags,
 	if err != nil {
 		return 0, err
 	}
+	// A deadline set while this write waited for admission stays
+	// enforceable only if the caller's buffer is not pinned for the flush.
+	copyOnly = copyOnly || dl != nil && dl.armed.Load()
 
 	if st.sendAborted.Load() {
 		// Abandoned while this write was in flight. Staging now would

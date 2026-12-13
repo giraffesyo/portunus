@@ -404,6 +404,34 @@ func TestAdmissionDeadlineSetWhileQueued(t *testing.T) {
 	admissionQueued(t, w, 0)
 }
 
+// A write that finds its stream's deadline armed once admitted is copied,
+// though it chose zero copy before the deadline was set: a buffer pinned for
+// the flush could not honor it.
+func TestDeadlineArmedByAdmissionTakesCopyPath(t *testing.T) {
+	client, server := pair(t, nil)
+	st, _ := announced(t, client, server)
+	w := client.w
+
+	release := pinFlusher(t, w)
+	defer release()
+	if err := st.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.appendData(st, make([]byte, 64<<10), 0, false, &st.wd, nil, false)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a write under a deadline pinned its buffer for a flush that never came")
+	}
+}
+
 // Writers parked in admission must all finish while others around them are
 // being cancelled and timing out of the queue.
 func TestAdmissionSurvivesChurn(t *testing.T) {

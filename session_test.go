@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -353,60 +354,93 @@ func TestDeadlineSetWhileParkedWakesIt(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			client, server := pair(t, nil)
-			opened, _ := openAccept(t, client, server)
-			cs := opened.(*NativeStream)
+			synctest.Test(t, func(t *testing.T) {
+				client, server := pipePair(t, nil)
+				opened, _ := openAccept(t, client, server)
+				cs := opened.(*NativeStream)
 
-			done := make(chan error, 1)
-			go func() { done <- tc.wait(cs) }()
-			time.Sleep(50 * time.Millisecond)
-			if err := tc.set(cs, time.Unix(1, 0)); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-done:
-				if !errors.Is(err, os.ErrDeadlineExceeded) {
-					t.Fatalf("want deadline error, got %v", err)
+				done := make(chan error, 1)
+				go func() { done <- tc.wait(cs) }()
+				synctest.Wait()
+				if err := tc.set(cs, time.Unix(1, 0)); err != nil {
+					t.Fatal(err)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("a deadline set while it waited did not wake it")
-			}
+				select {
+				case err := <-done:
+					if !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatalf("want deadline error, got %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("a deadline set while it waited did not wake it")
+				}
+			})
 		})
 	}
 }
 
 // A deadline set while a Read waits, but not yet passed, or cleared, leaves it waiting for data.
 func TestDeadlineMovedWhileParkedKeepsWaiting(t *testing.T) {
-	client, server := pair(t, nil)
-	cs, ss := openAccept(t, client, server)
+	synctest.Test(t, func(t *testing.T) {
+		client, server := pipePair(t, nil)
+		cs, ss := openAccept(t, client, server)
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := io.ReadFull(cs, make([]byte, 5))
-		done <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	for _, d := range []time.Time{time.Now().Add(time.Hour), {}} {
-		if err := cs.SetReadDeadline(d); err != nil {
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(cs, make([]byte, 5))
+			done <- err
+		}()
+		synctest.Wait()
+		for _, d := range []time.Time{time.Now().Add(time.Hour), {}} {
+			if err := cs.SetReadDeadline(d); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("read returned with no data and no deadline passed: %v", err)
+			default:
+			}
+		}
+		if _, err := ss.Write([]byte("hello")); err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case err := <-done:
-			t.Fatalf("read returned with no data and no deadline passed: %v", err)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	if _, err := ss.Write([]byte("hello")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
+		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("read never received the data")
-	}
+	})
+}
+
+// A Write its deadline wakes fails, though credit arrived in the same instant.
+func TestWriteWokenByDeadlineTakesNoCredit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := pipePair(t, nil)
+		opened, _ := openAccept(t, client, server)
+		cs := opened.(*NativeStream)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := cs.Write(make([]byte, 8<<20))
+			done <- err
+		}()
+		synctest.Wait()
+		// Credit the peer never granted: a write that took it would overrun the window.
+		cs.mu.Lock()
+		limit := cs.sendLimit
+		cs.sendLimit++
+		cs.mu.Unlock()
+		if err := cs.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("want deadline error, got %v", err)
+		}
+		cs.mu.Lock()
+		sent := cs.sent
+		cs.mu.Unlock()
+		if sent != limit {
+			t.Fatalf("a write its deadline woke went on to send %d bytes", sent-limit)
+		}
+	})
 }
 
 type writerFunc func([]byte) (int, error)
