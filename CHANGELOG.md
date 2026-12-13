@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/giraffesyo/portunus/compare/v0.1.3...v0.1.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* a deadline set while a stream's Read or Write waits never wakes it ([#15](https://github.com/giraffesyo/portunus/issues/15)) ([2ea6954](https://github.com/giraffesyo/portunus/commit/2ea6954b19e8281256866d424ae98bd37ae2e310))
+
 ## [0.1.3](https://github.com/giraffesyo/portunus/compare/v0.1.2...v0.1.3) (2026-12-12)
 
 
