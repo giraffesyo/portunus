@@ -102,11 +102,6 @@ type NativeStream struct {
 	rd deadline
 	wd deadline
 
-	// wdSet reports whether a write deadline is currently armed, read on
-	// the send hot path to choose the copy path over zero copy.
-	wdSet atomic.Bool
-	rdSet atomic.Bool
-
 	// lastActive is the UnixNano of the most recent payload in either
 	// direction, for the optional idle sweep. Atomic so the sweep never
 	// takes a stream lock.
@@ -121,20 +116,20 @@ type NativeStream struct {
 
 // hasWriteDeadline reports whether this stream's writes must be copied
 // rather than referenced, so a deadline stays enforceable after admission.
-func (s *NativeStream) hasWriteDeadline() bool { return s.wdSet.Load() }
+func (s *NativeStream) hasWriteDeadline() bool { return s.wd.armed.Load() }
 
 // readDeadline and writeDeadline return the channel closed when the deadline
 // expires, or nil when none is armed. Most streams never set one, and the
 // flag spares every Read and Write the deadline's mutex in that case.
 func (s *NativeStream) readDeadline() chan struct{} {
-	if !s.rdSet.Load() {
+	if !s.rd.armed.Load() {
 		return nil
 	}
 	return s.rd.wait()
 }
 
 func (s *NativeStream) writeDeadline() chan struct{} {
-	if !s.wdSet.Load() {
+	if !s.wd.armed.Load() {
 		return nil
 	}
 	return s.wd.wait()
@@ -348,6 +343,11 @@ func (s *NativeStream) WriteTo(dst io.Writer) (int64, error) {
 	defer s.rmu.Unlock()
 	var total int64
 	for {
+		// Checked each pass, as Read does: a relay with data always waiting
+		// never parks, where the deadline would otherwise be noticed.
+		if isClosedChan(s.readDeadline()) {
+			return total, os.ErrDeadlineExceeded
+		}
 		s.mu.Lock()
 		s.drain = append(s.drain[:0], s.rq...)
 		clear(s.rq)
@@ -552,7 +552,7 @@ func (s *NativeStream) writeLocked(p []byte, rest [][]byte) (total int64, used i
 		// A stream with an active write deadline takes the copy path: the
 		// deadline could not be honored once the caller's buffer is
 		// pinned in an iovec that the kernel is reading.
-		took, err := s.sess.w.appendData(s, p[:n], 0, s.hasWriteDeadline(), wd, more, false)
+		took, err := s.sess.w.appendData(s, p[:n], 0, s.hasWriteDeadline(), &s.wd, more, false)
 		if took < reserve {
 			// Give back credit for what was not taken. On an error that is
 			// all of it: the bytes were reserved above but never reached
@@ -749,12 +749,10 @@ func (s *NativeStream) SetWriteDeadline(t time.Time) error {
 // websocket upgrade, ends the server's background read this way.
 func (s *NativeStream) setReadDeadline(t time.Time) {
 	s.rd.set(t)
-	s.rdSet.Store(!t.IsZero())
 	notify(s.readable)
 }
 
 func (s *NativeStream) setWriteDeadline(t time.Time) {
 	s.wd.set(t)
-	s.wdSet.Store(!t.IsZero())
 	notify(s.writable)
 }

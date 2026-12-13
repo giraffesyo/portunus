@@ -301,16 +301,15 @@ func testHTTPHijack(t *testing.T, newPair Pair) {
 	client, server := newPair(t)
 	c := ctx(t)
 
-	hijacked := make(chan struct{})
+	hijacked := make(chan error, 1)
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			time.Sleep(100 * time.Millisecond)
 			conn, _, err := http.NewResponseController(w).Hijack()
-			if err != nil {
-				return
+			if err == nil {
+				_ = conn.Close()
 			}
-			close(hijacked)
-			_ = conn.Close()
+			hijacked <- err
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -326,7 +325,10 @@ func testHTTPHijack(t *testing.T, newPair Pair) {
 		t.Fatal(err)
 	}
 	select {
-	case <-hijacked:
+	case err := <-hijacked:
+		if err != nil {
+			t.Fatalf("hijacking the stream: %v", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("an http.Server could not hijack a stream: its background read was never woken")
 	}

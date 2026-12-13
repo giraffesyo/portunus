@@ -375,6 +375,86 @@ func TestDeadlineSetWhileParkedWakesIt(t *testing.T) {
 	}
 }
 
+// A deadline set while a Read waits, but not yet passed, or cleared, leaves it waiting for data.
+func TestDeadlineMovedWhileParkedKeepsWaiting(t *testing.T) {
+	client, server := pair(t, nil)
+	cs, ss := openAccept(t, client, server)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(cs, make([]byte, 5))
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	for _, d := range []time.Time{time.Now().Add(time.Hour), {}} {
+		if err := cs.SetReadDeadline(d); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("read returned with no data and no deadline passed: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if _, err := ss.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read never received the data")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A read deadline that passes while WriteTo is busy stops it, though more data has arrived.
+func TestWriteToStopsAtPassedDeadline(t *testing.T) {
+	client, server := pair(t, nil)
+	opened, ss := openAccept(t, client, server)
+	cs := opened.(*NativeStream)
+
+	calls := 0
+	dst := writerFunc(func(p []byte) (int, error) {
+		calls++
+		if calls > 1 {
+			return len(p), nil
+		}
+		if err := cs.SetReadDeadline(time.Unix(1, 0)); err != nil {
+			return 0, err
+		}
+		if _, err := ss.Write([]byte("second")); err != nil {
+			return 0, err
+		}
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			cs.mu.Lock()
+			queued := len(cs.rq)
+			cs.mu.Unlock()
+			if queued > 0 {
+				return len(p), nil
+			}
+			if time.Now().After(deadline) {
+				return 0, errors.New("the second write never arrived")
+			}
+		}
+	})
+	if _, err := ss.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	n, err := cs.WriteTo(dst)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("want deadline error, got %v", err)
+	}
+	if calls != 1 || n != int64(len("first")) {
+		t.Fatalf("WriteTo went on after its deadline passed: %d writes, %d bytes", calls, n)
+	}
+}
+
 func TestAcceptStreamContextCancel(t *testing.T) {
 	client, _ := pair(t, nil)
 	c, cancel := context.WithCancel(context.Background())
