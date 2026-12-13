@@ -335,6 +335,46 @@ func TestWriteDeadlineWhenWindowExhausted(t *testing.T) {
 	}
 }
 
+// A deadline set while a Write or WriteTo waits wakes it, though none was set when it began.
+func TestDeadlineSetWhileParkedWakesIt(t *testing.T) {
+	cases := []struct {
+		name string
+		wait func(st *NativeStream) error
+		set  func(st *NativeStream, t time.Time) error
+	}{
+		{"write waiting for credit", func(st *NativeStream) error {
+			_, err := st.Write(make([]byte, 8<<20))
+			return err
+		}, (*NativeStream).SetWriteDeadline},
+		{"WriteTo waiting for data", func(st *NativeStream) error {
+			_, err := st.WriteTo(io.Discard)
+			return err
+		}, (*NativeStream).SetReadDeadline},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := pair(t, nil)
+			opened, _ := openAccept(t, client, server)
+			cs := opened.(*NativeStream)
+
+			done := make(chan error, 1)
+			go func() { done <- tc.wait(cs) }()
+			time.Sleep(50 * time.Millisecond)
+			if err := tc.set(cs, time.Unix(1, 0)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("want deadline error, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("a deadline set while it waited did not wake it")
+			}
+		})
+	}
+}
+
 func TestAcceptStreamContextCancel(t *testing.T) {
 	client, _ := pair(t, nil)
 	c, cancel := context.WithCancel(context.Background())

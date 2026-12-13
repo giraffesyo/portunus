@@ -50,8 +50,8 @@ func (d *deadline) set(t time.Time) {
 
 // wait returns the channel closed on expiry, or nil when no deadline is set.
 // A nil channel never fires in a select, which is exactly what "no deadline"
-// means. Callers must re-fetch it after any set() they might race with;
-// stream code fetches it fresh per park.
+// means. A waiter parked on what this returned is not woken by a later set();
+// the stream wakes its parked callers on each set so they fetch it again.
 func (d *deadline) wait() chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()

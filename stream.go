@@ -729,15 +729,13 @@ func (s *NativeStream) LocalAddr() net.Addr  { return s.sess.conn.LocalAddr() }
 func (s *NativeStream) RemoteAddr() net.Addr { return s.sess.conn.RemoteAddr() }
 
 func (s *NativeStream) SetDeadline(t time.Time) error {
-	s.rd.set(t)
-	s.rdSet.Store(!t.IsZero())
+	s.setReadDeadline(t)
 	s.setWriteDeadline(t)
 	return nil
 }
 
 func (s *NativeStream) SetReadDeadline(t time.Time) error {
-	s.rd.set(t)
-	s.rdSet.Store(!t.IsZero())
+	s.setReadDeadline(t)
 	return nil
 }
 
@@ -746,7 +744,17 @@ func (s *NativeStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+// setReadDeadline wakes a Read or WriteTo already parked, which waits on the deadline it found:
+// none, when none was armed, which no later deadline could close. net/http's Hijack, behind every
+// websocket upgrade, ends the server's background read this way.
+func (s *NativeStream) setReadDeadline(t time.Time) {
+	s.rd.set(t)
+	s.rdSet.Store(!t.IsZero())
+	notify(s.readable)
+}
+
 func (s *NativeStream) setWriteDeadline(t time.Time) {
 	s.wd.set(t)
 	s.wdSet.Store(!t.IsZero())
+	notify(s.writable)
 }
