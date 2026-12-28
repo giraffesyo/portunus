@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/giraffesyo/portunus v0.0.0
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 )
 
 require (
